@@ -15,7 +15,7 @@
       {
         packages.default = pkgs.stdenv.mkDerivation {
           pname = "seednox";
-          version = "1.0.3";
+          version = "1.0.4";
           src = self;
 
           nativeBuildInputs = [

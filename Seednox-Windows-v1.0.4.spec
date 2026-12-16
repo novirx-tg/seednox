@@ -42,7 +42,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='Seednox-Windows-v1.0.3',
+    name='Seednox-Windows-v1.0.4',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -62,5 +62,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='Seednox-Windows-v1.0.3',
+    name='Seednox-Windows-v1.0.4',
 )

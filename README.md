@@ -1,10 +1,10 @@
-# 🛡 Seednox v1.0.3 — Personal Vault & Telegram Bot
+# 🛡 Seednox v1.0.4 — Personal Vault & Telegram Bot
 
 > **Ваши секреты всегда под надёжной аметистовой защитой!**
 
 Open-source графическое ПК-приложение (GUI Launcher) и Telegram-бот для **безопасного хранения любых секретных данных** — сид-фраз, паролей, приватных ключей, заметок и других чувствительных записей. Шифрование Argon2id + AES-256-GCM.
 
-[![Version](https://img.shields.io/badge/version-1.0.3-purple.svg)](https://github.com/novirx-tg/seednox/releases/tag/v1.0.3)
+[![Version](https://img.shields.io/badge/version-1.0.4-purple.svg)](https://github.com/novirx-tg/seednox/releases/tag/v1.0.4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-green.svg)](https://python.org)
 [![GitHub](https://img.shields.io/badge/GitHub-novirx--tg%2Fseednox-181717?logo=github)](https://github.com/novirx-tg/seednox)
@@ -38,8 +38,8 @@ Open-source графическое ПК-приложение (GUI Launcher) и T
 
 ### 💻 Установка на Windows x64 (рекомендуется)
 
-1. Перейдите на страницу [GitHub Releases v1.0.3](https://github.com/novirx-tg/seednox/releases/tag/v1.0.3).
-2. Скачайте программу установки **`Seednox-Setup-v1.0.3.exe`** (или портативный архив `Seednox-v1.0.3-Windows-x64.zip`).
+1. Перейдите на страницу [GitHub Releases v1.0.4](https://github.com/novirx-tg/seednox/releases/tag/v1.0.4).
+2. Скачайте программу установки **`Seednox-Setup-v1.0.4.exe`** (или портативный архив `Seednox-v1.0.4-Windows-x64.zip`).
 3. Запустите установщик и следуйте шагам Мастера Установки.
 4. Запустите Seednox через ярлык в меню **Пуск** или на **Рабочем столе**.
 5. В разделе **«⚙️ Настройки»** вставьте ваш `BOT_TOKEN` и нажмите **«💾 Сохранить»**.
@@ -47,6 +47,15 @@ Open-source графическое ПК-приложение (GUI Launcher) и T
 ---
 
 ## 📋 Changelog
+
+### v1.0.4 (2026-12-16)
+- 🔐 **Шифрование с привязкой к записи (AAD, формат SN2)**: AES-256-GCM привязывает шифротекст к пользователю, типу записи и полю — перенос блоков между записями отклоняется. Старые записи мигрируют автоматически при первом открытии.
+- 🛡 **Fail-closed доступ**: без `ALLOWED_USER_IDS` бот не стартует, список ID строго валидируется.
+- 🔒 **Сессии и PIN**: блокировка после 5 неверных PIN не сбрасывается вводом пароля, истёкшая сессия не воскрешается по PIN.
+- 💾 **Бэкапы**: `entry_type` сохраняется при экспорте и восстановлении, KDF-параметры проверяются строго, есть лимит размера файла.
+- 🗄 **SQLCipher и удаление**: исправлено подключение к зашифрованной БД, неверный ключ отклоняется; удаление пользователя очищает все связанные данные.
+- ⚡ **Без зависаний бота**: Argon2 при разблокировке работает вне event loop (`asyncio.to_thread`).
+- 🐳 **Docker**: multi-stage образ, рантайм только с `libsqlcipher1`, hardened compose (`read_only`, `cap_drop: ALL`); CI собирает образ на каждом запуске.
 
 ### v1.0.3 (2026-09-06)
 - 🚨 **OpSec & Правдоподобное отрицание**: запись `"unlock"` при входе под принуждением для защиты от анализа audit_log.
@@ -86,4 +95,4 @@ Open-source графическое ПК-приложение (GUI Launcher) и T
 
 ---
 
-**Seednox v1.0.3** — [@seednox](https://t.me/seednox) · [Сайт](https://novirx.cyou/seednox/) · [GitHub](https://github.com/novirx-tg/seednox)
+**Seednox v1.0.4** — [@seednox](https://t.me/seednox) · [Сайт](https://novirx.cyou/seednox/) · [GitHub](https://github.com/novirx-tg/seednox)

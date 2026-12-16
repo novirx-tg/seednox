@@ -14,6 +14,18 @@
 
 ## 🗂 История релизов
 
+### v1.0.4 — 2026-12-16
+- 🔐 **Шифрование с привязкой к записи (AAD, формат SN2)**: AES-256-GCM теперь привязывает шифротекст к пользователю, типу записи и полю — перенос блоков между записями и типами (seed ↔ note) отклоняется. Старые записи автоматически мигрируют в новый формат при первом открытии.
+- 🛡 **Fail-closed доступ**: без `ALLOWED_USER_IDS` бот не стартует, список ID строго валидируется при запуске.
+- 🔒 **Сессии и PIN**: блокировка после 5 неверных PIN не сбрасывается вводом пароля, истёкшая сессия не воскрешается проверкой PIN.
+- 💾 **Бэкапы**: тип записи (`entry_type`) сохраняется и восстанавливается при импорте, KDF-параметры заголовка бэкапа строго проверяются, добавлен лимит размера файла.
+- 🗄 **SQLCipher**: исправлено подключение к зашифрованной БД, неверный ключ отклоняется ошибкой, удаление пользователя очищает все связанные записи.
+- ⚡ **Производительность бота**: Argon2 при разблокировке вынесен из event loop (`asyncio.to_thread`) — бот больше не подвисает на разблокировке.
+- 🐳 **Docker**: multi-stage сборка, в рантайме только библиотека `libsqlcipher1`, compose в hardened-режиме (`read_only`, `cap_drop: ALL`, `no-new-privileges`); CI собирает Docker-образ при каждом запуске.
+- ⚙️ **CI**: actions обновлены до node24 (`checkout` v7, `setup-python` v7) — убрано предупреждение о Node 20.
+- 🚀 **Официальный установщик**: выпущен `Seednox-Setup-v1.0.4.exe`.
+- ⚠️ **Действие пользователя не требуется**: старые данные мигрируют автоматически при первом открытии после обновления.
+
 ### v1.0.3 — 2026-09-06
 - 🚨 **OpSec & Правдоподобное отрицание (Plausible Deniability)**: унифицирована запись в журнал аудита при входе под принуждением (`unlock` вместо раскрывающего `unlock_duress`).
 - ⏳ **Устранение UI Freeze при импорте бэкапов**:
@@ -52,22 +64,22 @@
 ## 💻 Установка — Windows x64
 
 ### Вариант 1. Установочный мастер (Рекомендуется)
-1. Перейдите на страницу [GitHub Releases v1.0.3](https://github.com/novirx-tg/seednox/releases/tag/v1.0.3).
-2. Скачайте программу установки `Seednox-Setup-v1.0.3.exe`.
+1. Перейдите на страницу [GitHub Releases v1.0.4](https://github.com/novirx-tg/seednox/releases/tag/v1.0.4).
+2. Скачайте программу установки `Seednox-Setup-v1.0.4.exe`.
 3. Запустите инсталлятор и следуйте подсказкам мастера.
 
 ### Вариант 2. Портативная версией (.zip)
-1. Скачайте архив `Seednox-v1.0.3-Windows-x64.zip` и `SHA256SUMS.txt`.
+1. Скачайте архив `Seednox-v1.0.4-Windows-x64.zip` и `SHA256SUMS.txt`.
 2. Сверьте хеш в PowerShell:
    ```powershell
-   Get-FileHash Seednox-v1.0.3-Windows-x64.zip -Algorithm SHA256
+   Get-FileHash Seednox-v1.0.4-Windows-x64.zip -Algorithm SHA256
    ```
-3. Распакуйте и запустите `Seednox-Windows-v1.0.3.exe`.
+3. Распакуйте и запустите `Seednox-Windows-v1.0.4.exe`.
 
 > **Самостоятельная сборка из исходников**:
 > ```powershell
 > pip install -r requirements.txt pyinstaller pillow
-> pyinstaller Seednox-Windows-v1.0.3.spec
+> pyinstaller Seednox-Windows-v1.0.4.spec
 > iscc Seednox-Setup.iss
 > ```
 
@@ -78,7 +90,7 @@
 ```bash
 git clone https://github.com/novirx-tg/seednox.git
 cd seednox
-git checkout v1.0.3
+git checkout v1.0.4
 cp .env.example .env   # заполните BOT_TOKEN
 docker compose up -d --build
 ```

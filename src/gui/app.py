@@ -223,7 +223,7 @@ class SeednoxApp(ctk.CTk):
         super().__init__()
 
         # Конфигурация окна
-        self.title("Seednox — PC Launcher & Local Vault v1.0.3")
+        self.title("Seednox — PC Launcher & Local Vault v1.0.4")
         self.geometry("1000x650")
         self.minsize(760, 520)
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
@@ -445,7 +445,7 @@ class SeednoxApp(ctk.CTk):
         # Информация о версии внизу
         license_label = ctk.CTkLabel(
             self.sidebar,
-            text="Seednox v1.0.3 • Open Source",
+            text="Seednox v1.0.4 • Open Source",
             font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=COLOR_TEXT_MUTED
         )
