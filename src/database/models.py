@@ -4,6 +4,7 @@ from datetime import datetime
 
 @dataclass
 class User:
+    # Секреты исключены из repr вручную: хеши и соль нельзя светить в логи.
     telegram_id: int
     password_hash: str
     salt: bytes
@@ -12,6 +13,9 @@ class User:
     pin_enabled: bool = False
     duress_password_hash: str | None = None
     risk_accepted_at: datetime | None = None
+
+    def __repr__(self) -> str:
+        return f"User(telegram_id={self.telegram_id!r}, pin_enabled={self.pin_enabled!r})"
 
 
 # Типы записей

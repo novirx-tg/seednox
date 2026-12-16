@@ -17,6 +17,22 @@ from src.bot.states import (
 
 catchall_router = Router()
 
+SENSITIVE_STATE_NAMES = {
+    "Registration:password",
+    "Registration:password_confirm",
+    "Unlock:password",
+    "Unlock:pin",
+    "AddWallet:seed",
+    "AddWallet:note",
+    "EditWallet:new_note",
+    "ReAuth:password",
+    "BackupRestore:password",
+    "SetupPin:pin",
+    "SetupPin:pin_confirm",
+    "SetupDuress:password",
+    "SetupDuress:password_confirm",
+}
+
 _INPUT_STATES = (
     Registration,
     Unlock,
@@ -46,10 +62,17 @@ _HINTS = {
 
 @catchall_router.message(StateFilter(*_INPUT_STATES))
 async def hint_in_state(message: Message, state: FSMContext) -> None:
+    current = await state.get_state()
+    # В чувствительных состояниях любой текст — потенциальный секрет
+    # не в той фазе: удаляем его из чата, а не оставляем в истории.
+    if current in SENSITIVE_STATE_NAMES:
+        try:
+            await message.delete()
+        except Exception:
+            pass
     if not message.text:
         await message.answer("Отправьте текстовое сообщение.")
         return
-    current = await state.get_state()
     hint = _HINTS.get(current or "", "завершите шаг")
     await message.answer(
         f"Сейчас: {hint}.\n\n"

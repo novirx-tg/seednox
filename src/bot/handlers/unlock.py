@@ -1,8 +1,10 @@
+import asyncio
+
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
-from src.bot.helpers import is_duress_password, log_action
+from src.bot.helpers import delete_quietly, is_duress_password
 from src.bot.keyboards import MENU_BUTTONS, cancel_keyboard, locked_keyboard, main_menu_keyboard
 from src.bot.states import Unlock
 from src.config import get_settings
@@ -34,7 +36,7 @@ async def process_unlock_password(
     settings = get_settings()
     telegram_id = message.from_user.id
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
 
     locked, remaining = await repo.get_login_lock(telegram_id)
     if locked:
@@ -50,8 +52,12 @@ async def process_unlock_password(
         await state.clear()
         return
 
-    is_duress = is_duress_password(user, password)
-    is_master = verify_password(user.password_hash, password)
+    is_duress, is_master = await asyncio.to_thread(
+        lambda: (
+            is_duress_password(user, password),
+            verify_password(user.password_hash, password),
+        )
+    )
 
     if not is_master and not is_duress:
         now_locked, dur = await repo.record_login_failure(
@@ -65,9 +71,8 @@ async def process_unlock_password(
         await state.clear()
         return
 
-    await repo.reset_login_attempts(telegram_id)
-
     if is_duress:
+        await repo.reset_login_attempts(telegram_id)
         session.unlock(telegram_id, password, is_duress=True, pin_required=False)
         await state.clear()
         await audit.log(telegram_id, "unlock")
@@ -82,6 +87,9 @@ async def process_unlock_password(
         await message.answer("🔢 Введите 6-значный PIN:", reply_markup=cancel_keyboard())
         return
 
+    # Счётчик сбрасываем только при полном unlock (без PIN-шага):
+    # иначе верным мастер-паролем его можно обнулять перед каждой серией PIN.
+    await repo.reset_login_attempts(telegram_id)
     await state.clear()
     await audit.log(telegram_id, "unlock")
     remaining = session.format_remaining(telegram_id)
@@ -99,7 +107,12 @@ async def process_unlock_pin(
     settings = get_settings()
     telegram_id = message.from_user.id
     pin = (message.text or "").strip()
-    await message.delete()
+    await delete_quietly(message)
+
+    if not session.peek_pending_pin(telegram_id):
+        await state.clear()
+        await message.answer("Сессия устарела. Введите мастер-пароль: /unlock")
+        return
 
     if not pin.isdigit() or len(pin) != 6:
         await message.answer("PIN должен быть 6 цифр.")
@@ -110,7 +123,7 @@ async def process_unlock_pin(
         await state.clear()
         return
 
-    if not verify_password(user.pin_hash, pin):
+    if not await asyncio.to_thread(verify_password, user.pin_hash, pin):
         now_locked, dur = await repo.record_login_failure(
             telegram_id, settings.max_password_attempts, settings.lockout_duration,
         )

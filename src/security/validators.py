@@ -56,9 +56,10 @@ def validate_seed_phrase(seed: str) -> ValidationResult:
                 "Слова сид-фразы должны содержать только латинские буквы (a-z)",
             )
         if word not in BIP39_WORD_SET:
+            # Не эхоим введённое слово: это может быть фрагмент секрета.
             return ValidationResult(
                 False,
-                f"Слово '{word}' не найдено в словаре BIP-39",
+                "Одно из слов сид-фразы не найдено в словаре BIP-39",
             )
 
     # Проверка контрольной суммы BIP-39

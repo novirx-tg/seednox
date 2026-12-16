@@ -1,9 +1,11 @@
+import asyncio
 from datetime import datetime, timezone
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from src.bot.helpers import delete_quietly
 from src.bot.keyboards import MENU_BUTTONS, cancel_keyboard, main_menu_keyboard, risk_ack_keyboard
 from src.bot.states import Registration
 from src.crypto import generate_salt, hash_password
@@ -70,7 +72,7 @@ async def cancel_registration(message: Message, state: FSMContext) -> None:
 )
 async def process_password(message: Message, state: FSMContext) -> None:
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
 
     result = validate_password(password)
     if not result.valid:
@@ -107,7 +109,7 @@ async def process_password_confirm(
     audit: AuditLogger,
 ) -> None:
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
 
     data = await state.get_data()
     if password != data.get("password"):
@@ -117,7 +119,7 @@ async def process_password_confirm(
 
     telegram_id = message.from_user.id
     salt = generate_salt()
-    password_hash = hash_password(password)
+    password_hash = await asyncio.to_thread(hash_password, password)
     now = datetime.now(timezone.utc)
 
     await repo.create_user(telegram_id, password_hash, salt, risk_accepted_at=now)

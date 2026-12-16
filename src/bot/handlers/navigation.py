@@ -62,7 +62,7 @@ async def nav_lock(
 @router.message(Command("status"))
 async def nav_status(message: Message, state: FSMContext, session: SessionManager) -> None:
     await _reset(state)
-    await actions.do_status(message, session)
+    await actions.do_status(message, state, session)
 
 
 @router.message(F.text == "📋 Мои кошельки")

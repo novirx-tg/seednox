@@ -45,3 +45,8 @@ jobs:
       - name: Verify 100% Bit-for-bit Reproducible Builds
         run: |
           python scripts/verify_reproducibility.py
+
+      - name: Build Docker image
+        run: |
+          docker build -t seednox:test .
+          docker compose config -q

@@ -29,20 +29,34 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _redact_url(url: str) -> str:
+    """Скрывает userinfo (логин:пароль) прокси из логов."""
+    if "://" in url and "@" in url:
+        scheme, rest = url.split("://", 1)
+        return f"{scheme}://***@{rest.split('@', 1)[1]}"
+    return url
+
+
+async def _cleanup_loop(session: SessionManager) -> None:
+    while True:
+        await asyncio.sleep(60)
+        session.cleanup_expired()
+
+
 async def main() -> None:
     settings = get_settings()
-    if not settings.bot_token.get_secret_value():
+    if not settings.bot_token.get_secret_value().strip():
         logger.error("BOT_TOKEN не задан. Скопируйте .env.example → .env")
         sys.exit(1)
 
     if not settings.allowed_user_ids:
-        logger.warning(
-            "⚠️ ВНИМАНИЕ: ALLOWED_USER_IDS не задан в .env! "
-            "Бот доступен ЛЮБОМУ пользователю Telegram. "
-            "Настоятельно рекомендуется ограничить доступ: ALLOWED_USER_IDS=your_telegram_id"
+        # Fail-closed: без allowlist бот, хранящий сиды, не стартует.
+        logger.error(
+            "ALLOWED_USER_IDS не задан в .env! Запуск запрещён: "
+            "укажите свой Telegram ID, например ALLOWED_USER_IDS=123456789"
         )
-    else:
-        logger.info("Контроль доступа активен для %d Telegram ID", len(settings.allowed_user_ids))
+        sys.exit(1)
+    logger.info("Контроль доступа активен для %d Telegram ID", len(settings.allowed_user_ids))
 
     db_key = (
         settings.db_encryption_key.get_secret_value()
@@ -65,11 +79,11 @@ async def main() -> None:
         session_kwargs = {}
         if settings.telegram_proxy:
             session_kwargs["proxy"] = settings.telegram_proxy
-            logger.info("Подключен Telegram Proxy: %s", settings.telegram_proxy)
+            logger.info("Подключен Telegram Proxy: %s", _redact_url(settings.telegram_proxy))
         if settings.telegram_api_url:
             from aiogram.client.telegram import TelegramAPIServer
             session_kwargs["api"] = TelegramAPIServer.from_base(settings.telegram_api_url)
-            logger.info("Используется кастомное зеркало Telegram API: %s", settings.telegram_api_url)
+            logger.info("Используется кастомное зеркало Telegram API: %s", _redact_url(settings.telegram_api_url))
         bot_session = AiohttpSession(**session_kwargs)
 
     bot = Bot(
@@ -103,14 +117,19 @@ async def main() -> None:
     dp.update.middleware(CallbackAnswerMiddleware())
     dp.include_router(setup_routers())
 
-    me = await bot.get_me()
-    await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Seednox v%s запущен (@%s) — один экземпляр!", __version__, me.username)
-
+    cleanup_task = asyncio.create_task(_cleanup_loop(session))
     try:
+        me = await bot.get_me()
+        await bot.delete_webhook(drop_pending_updates=True)
+        logger.info("Seednox v%s запущен (@%s) — один экземпляр!", __version__, me.username)
         # handle_as_tasks=False — строгая очередь, без гонок FSM
         await dp.start_polling(bot, drop_pending_updates=True)
+    except Exception:
+        logger.exception("Не удалось запустить бота (токен/Telegram API?)")
+        sys.exit(1)
     finally:
+        cleanup_task.cancel()
+        session.lock_all()
         await repo.close()
         await bot.session.close()
         logger.info("Seednox остановлен")
