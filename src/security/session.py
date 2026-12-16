@@ -92,10 +92,20 @@ class SessionManager:
         )
 
     def verify_pin(self, telegram_id: int) -> None:
-        session = self._sessions.get(telegram_id)
+        # Только через _get(): истёкшая сессия не воскрешается по PIN.
+        session = self._get(telegram_id)
         if session:
             session.pin_verified = True
             session.refresh()
+
+    def cleanup_expired(self) -> int:
+        """Проактивно затирает истёкшие сессии (вызывается фоновой задачей)."""
+        expired = [
+            tid for tid, s in self._sessions.items() if s.is_expired(self._timeout)
+        ]
+        for tid in expired:
+            self.lock(tid)
+        return len(expired)
 
     def is_duress_mode(self, telegram_id: int) -> bool:
         session = self._sessions.get(telegram_id)

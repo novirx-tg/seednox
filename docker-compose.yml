@@ -9,5 +9,14 @@ services:
       # Всегда один путь внутри контейнера, данные — в ./data на хосте
       DATABASE_PATH: /app/data/seednox.db
     volumes:
+      # NB: на чистом Linux-хосте каталог создаст root — перед первым
+      # запуском сделайте: mkdir -p ./data && chown 1000:1000 ./data
       - ./data:/app/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     # Не открываем порты — бот работает через polling

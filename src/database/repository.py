@@ -1,6 +1,9 @@
+import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 import aiosqlite
 
@@ -16,7 +19,13 @@ class Repository:
 
     async def connect(self) -> None:
         self._connection = await open_database(self._db_path, self._encryption_key)
-        self._connection.row_factory = aiosqlite.Row  # type: ignore[name-defined]
+        if self._encryption_key:
+            # sqlcipher3 курсор несовместим со stdlib sqlite3.Row.
+            import sqlcipher3.dbapi2 as sqlcipher
+
+            self._connection.row_factory = sqlcipher.Row  # type: ignore[attr-defined]
+        else:
+            self._connection.row_factory = aiosqlite.Row  # type: ignore[name-defined]
         await self._create_tables()
         await self._migrate()
 
@@ -104,8 +113,10 @@ class Repository:
             try:
                 await self._connection.execute(sql)
                 await self._connection.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                # Дубликат колонки — норма для уже мигрированной БД.
+                if "duplicate column" not in str(exc).lower():
+                    logger.warning("Миграция не применилась (%s): %s", sql, exc)
 
     def _row_to_user(self, row) -> User:
         return User(
@@ -146,6 +157,12 @@ class Repository:
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
+
+    async def get_user_ids(self) -> list[int]:
+        assert self._connection is not None
+        cursor = await self._connection.execute("SELECT telegram_id FROM users")
+        rows = await cursor.fetchall()
+        return [row["telegram_id"] for row in rows]
 
     async def user_exists(self, telegram_id: int) -> bool:
         assert self._connection is not None
@@ -233,8 +250,9 @@ class Repository:
         query = f"SELECT * FROM {table} WHERE telegram_id = ?"
         params: list = [telegram_id]
         if search:
-            query += " AND name LIKE ?"
-            params.append(f"%{search}%")
+            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query += " AND name LIKE ? ESCAPE '\\'"
+            params.append(f"%{escaped}%")
         query += " ORDER BY name"
         cursor = await self._connection.execute(query, params)
         rows = await cursor.fetchall()
@@ -268,6 +286,27 @@ class Repository:
         cursor = await self._connection.execute(
             f"UPDATE {table} SET name = ?, updated_at = ? WHERE id = ? AND telegram_id = ?",
             (new_name, now, wallet_id, telegram_id),
+        )
+        await self._connection.commit()
+        return cursor.rowcount > 0
+
+    async def update_wallet_payload(
+        self,
+        wallet_id: int,
+        telegram_id: int,
+        encrypted_seed: bytes,
+        encrypted_note: bytes | None,
+        *,
+        decoy: bool = False,
+    ) -> bool:
+        """Перезаписывает зашифрованный payload целиком (миграция формата/AAD)."""
+        assert self._connection is not None
+        table = "decoy_wallets" if decoy else "wallets"
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = await self._connection.execute(
+            f"UPDATE {table} SET encrypted_seed = ?, encrypted_note = ?, updated_at = ? "
+            "WHERE id = ? AND telegram_id = ?",
+            (encrypted_seed, encrypted_note, now, wallet_id, telegram_id),
         )
         await self._connection.commit()
         return cursor.rowcount > 0
@@ -317,21 +356,43 @@ class Repository:
         await self._connection.execute(
             "DELETE FROM decoy_wallets WHERE telegram_id = ?", (telegram_id,),
         )
+        await self._connection.execute(
+            "DELETE FROM login_attempts WHERE telegram_id = ?", (telegram_id,),
+        )
+        await self._connection.execute(
+            "DELETE FROM audit_log WHERE telegram_id = ?", (telegram_id,),
+        )
         cursor = await self._connection.execute(
             "DELETE FROM users WHERE telegram_id = ?", (telegram_id,),
         )
         await self._connection.commit()
         return cursor.rowcount > 0
 
+    async def checkpoint(self) -> None:
+        """Сворачивает WAL в основной файл (для корректной копии БД)."""
+        assert self._connection is not None
+        try:
+            await self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            await self._connection.commit()
+        except Exception as exc:
+            logger.warning("wal_checkpoint не выполнен: %s", exc)
+
     async def import_wallets(
         self,
         telegram_id: int,
-        items: list[tuple[str, bytes, bytes | None]],
+        items: list[tuple],
     ) -> int:
         count = 0
-        for name, enc_seed, enc_note in items:
+        for item in items:
+            # Поддержка старого 3-кортежа и нового с entry_type.
+            name, enc_seed, enc_note = item[0], item[1], item[2]
+            entry_type = item[3] if len(item) > 3 else "seed"
+            if entry_type not in ("seed", "password", "private_key", "note", "other"):
+                entry_type = "seed"
             try:
-                await self.add_wallet(telegram_id, name, enc_seed, enc_note)
+                await self.add_wallet(
+                    telegram_id, name, enc_seed, enc_note, entry_type,
+                )
                 count += 1
             except Exception:
                 pass
@@ -358,28 +419,40 @@ class Repository:
         self, telegram_id: int, max_attempts: int, lockout_duration: int,
     ) -> tuple[bool, int]:
         assert self._connection is not None
-        cursor = await self._connection.execute(
-            "SELECT attempts FROM login_attempts WHERE telegram_id = ?",
-            (telegram_id,),
-        )
-        row = await cursor.fetchone()
-        attempts = (row["attempts"] + 1) if row else 1
-        locked_until = 0.0
-        now_locked = False
-        if attempts >= max_attempts:
-            locked_until = time.time() + lockout_duration
-            attempts = 0
-            now_locked = True
+        # Атомарный инкремент одним стейтментом: параллельные попытки
+        # больше не могут прочитав одно значение вместе засчитаться как одна.
         await self._connection.execute(
             """
             INSERT INTO login_attempts (telegram_id, attempts, locked_until)
-            VALUES (?, ?, ?)
-            ON CONFLICT(telegram_id) DO UPDATE SET attempts = ?, locked_until = ?
+            VALUES (?, 1, 0)
+            ON CONFLICT(telegram_id) DO UPDATE SET attempts = attempts + 1
             """,
-            (telegram_id, attempts, locked_until, attempts, locked_until),
+            (telegram_id,),
         )
         await self._connection.commit()
-        return now_locked, lockout_duration if now_locked else 0
+        cursor = await self._connection.execute(
+            "SELECT attempts, locked_until FROM login_attempts WHERE telegram_id = ?",
+            (telegram_id,),
+        )
+        row = await cursor.fetchone()
+        attempts = row["attempts"] if row else 0
+        locked_until = row["locked_until"] if row else 0.0
+        # Истёкший замок не должен переноситься на новый счётчик.
+        if locked_until and locked_until <= time.time():
+            locked_until = 0.0
+        if attempts >= max_attempts:
+            locked_until = time.time() + lockout_duration
+            await self._connection.execute(
+                "UPDATE login_attempts SET attempts = 0, locked_until = ? "
+                "WHERE telegram_id = ?",
+                (locked_until, telegram_id),
+            )
+            await self._connection.commit()
+            return True, lockout_duration
+        if row and (row["locked_until"] or 0) > time.time():
+            # Уже заблокирован параллельной попыткой.
+            return True, int(row["locked_until"] - time.time())
+        return False, 0
 
     async def reset_login_attempts(self, telegram_id: int) -> None:
         assert self._connection is not None

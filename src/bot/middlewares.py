@@ -14,6 +14,9 @@ SENSITIVE_STATES = {
     "Unlock:password",
     "Unlock:pin",
     "AddWallet:seed",
+    "AddWallet:note",
+    "AddDecoyWallet:seed",
+    "EditWallet:new_note",
     "ReAuth:password",
     "BackupRestore:password",
     "SetupPin:pin",
@@ -102,7 +105,9 @@ class AccessControlMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         if not self.allowed_user_ids:
-            return await handler(event, data)
+            # Fail-closed: без allowlist бот никого не пускает.
+            logger.error("ALLOWED_USER_IDS не задан — доступ запрещён всем")
+            return None
 
         user_id = None
         if isinstance(event, Message) and event.from_user:
@@ -116,11 +121,7 @@ class AccessControlMiddleware(BaseMiddleware):
                 user_id = event.callback_query.from_user.id
 
         if user_id is not None and user_id not in self.allowed_user_ids:
-            logger.warning(
-                "Доступ заблокирован для telegram_id=%s. Список разрешенных: %s",
-                user_id,
-                self.allowed_user_ids,
-            )
+            logger.warning("Доступ заблокирован для telegram_id=%s", user_id)
             return None  # Молча игнорируем (Stealth Mode)
 
         return await handler(event, data)

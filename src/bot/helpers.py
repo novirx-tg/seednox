@@ -1,11 +1,20 @@
+import asyncio
+
 from aiogram.types import Message
 
 from src.bot.keyboards import locked_keyboard
 from src.crypto import verify_password
 from src.database.models import User
-from src.database.repository import Repository
 from src.security.audit import AuditLogger
 from src.security.session import SessionManager
+
+
+async def delete_quietly(message: Message) -> None:
+    """Удаляет сообщение с секретом; ошибка удаления не должна ронять хендлер."""
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
 
 async def reply_locked(message: Message) -> None:
@@ -27,15 +36,17 @@ def use_decoy(session: SessionManager, telegram_id: int) -> bool:
 
 
 async def verify_user_password(user: User, password: str) -> bool:
-    if verify_password(user.password_hash, password):
+    if await asyncio.to_thread(verify_password, user.password_hash, password):
         return True
-    if user.duress_password_hash and verify_password(user.duress_password_hash, password):
+    if user.duress_password_hash and await asyncio.to_thread(
+        verify_password, user.duress_password_hash, password
+    ):
         return True
     return False
 
 
 async def verify_master_password(user: User, password: str) -> bool:
-    return verify_password(user.password_hash, password)
+    return await asyncio.to_thread(verify_password, user.password_hash, password)
 
 
 def is_duress_password(user: User, password: str) -> bool:

@@ -24,6 +24,13 @@ _LABELS = {
 
 
 def check_password_strength(password: str) -> StrengthResult:
+    if not password:
+        return StrengthResult(
+            score=0,
+            label=_LABELS[0],
+            feedback="Пароль не может быть пустым",
+            acceptable=False,
+        )
     if _zxcvbn is None:
         acceptable = len(password) >= 14
         return StrengthResult(
@@ -33,7 +40,17 @@ def check_password_strength(password: str) -> StrengthResult:
             acceptable=acceptable,
         )
 
-    result = _zxcvbn(password)
+    # zxcvbn отвергает пароли длиннее 72 символов — оцениваем префикс,
+    # приемлемость длинного пароля при этом не занижаем.
+    try:
+        result = _zxcvbn(password[:72])
+    except Exception:
+        return StrengthResult(
+            score=1,
+            label=_LABELS[1],
+            feedback="Не удалось оценить надёжность пароля",
+            acceptable=False,
+        )
     score = result["score"]
     hints = result.get("feedback", {}).get("warning") or ""
     suggestions = result.get("feedback", {}).get("suggestions") or []
@@ -43,7 +60,7 @@ def check_password_strength(password: str) -> StrengthResult:
         score=score,
         label=_LABELS.get(score, "неизвестно"),
         feedback=feedback,
-        acceptable=score >= 2,
+        acceptable=(score >= 2 and len(password) >= 8) or score >= 3,
     )
 
 

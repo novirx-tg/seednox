@@ -6,6 +6,7 @@ import logging
 import shutil
 import threading
 import gc
+import webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -21,6 +22,8 @@ from src.crypto import (
     verify_password,
     encrypt_seed,
     decrypt_seed,
+    is_v2_blob,
+    make_aad,
 )
 from src.security.backup import (
     create_encrypted_backup,
@@ -29,6 +32,8 @@ from src.security.backup import (
     backup_item_to_bytes,
 )
 from src.gui.launcher_worker import BotLauncher
+from src.security.password_strength import check_password_strength
+from src.security.validators import validate_password, validate_seed_phrase, validate_wallet_name
 
 # Настройка системного логгера
 logging.basicConfig(level=logging.INFO)
@@ -238,6 +243,9 @@ class SeednoxApp(ctk.CTk):
         self.vault_user_id = None
         self.vault_salt = None
         self.active_wallet = None
+        # Поколение сейфа: фоновые задачи сверяются, что Lock/Restore
+        # не произошли, пока они работали.
+        self._vault_generation = 0
 
         # Инициализация репозитория базы данных
         db_key = (
@@ -265,6 +273,13 @@ class SeednoxApp(ctk.CTk):
                 try:
                     if self.settings.database_path.exists():
                         shutil.move(str(self.settings.database_path), str(corrupted_path))
+                        # Остатки WAL от битого файла нельзя оставлять:
+                        # SQLite применит их к новой базе.
+                        for suffix in ("-wal", "-shm"):
+                            sidecar = self.settings.database_path.with_name(
+                                self.settings.database_path.name + suffix
+                            )
+                            sidecar.unlink(missing_ok=True)
                         moved = True
                 except Exception:
                     pass
@@ -728,15 +743,19 @@ class SeednoxApp(ctk.CTk):
                 self.log_queue.task_done()
         except queue.Empty:
             pass
-
-        # Если бот упал сам, переключаем кнопки
-        if not self.launcher.is_running() and self.btn_stop_bot.cget("state") == "normal":
-            self.status_indicator.configure(text_color=COLOR_ERROR)
-            self.status_text.configure(text="Бот: Остановлен")
-            self.btn_start_bot.configure(state="normal")
-            self.btn_stop_bot.configure(state="disabled")
-
-        self.after(100, self._process_logs)
+        except Exception:
+            logger.exception("Ошибка обновления консоли логов")
+        finally:
+            # Если бот упал сам, переключаем кнопки
+            try:
+                if not self.launcher.is_running() and self.btn_stop_bot.cget("state") == "normal":
+                    self.status_indicator.configure(text_color=COLOR_ERROR)
+                    self.status_text.configure(text="Бот: Остановлен")
+                    self.btn_start_bot.configure(state="normal")
+                    self.btn_stop_bot.configure(state="disabled")
+            except Exception:
+                pass
+            self.after(100, self._process_logs)
 
     def _refresh_launcher_stats(self) -> None:
         """Обновляет статистику БД."""
@@ -813,11 +832,9 @@ class SeednoxApp(ctk.CTk):
 
         # Загружаем список пользователей
         try:
-            # Делаем простой запрос в БД для получения зарегистрированных telegram_id
-            cursor = run_async(self.repo._connection.execute("SELECT telegram_id FROM users"))
-            rows = run_async(cursor.fetchall())
-            user_ids = [str(r["telegram_id"]) for r in rows]
+            user_ids = [str(i) for i in run_async(self.repo.get_user_ids())]
         except Exception:
+            logger.exception("Не удалось загрузить список пользователей")
             user_ids = []
 
         if not user_ids:
@@ -1002,8 +1019,12 @@ class SeednoxApp(ctk.CTk):
                 messagebox.showerror("Ошибка ввода", "Telegram ID должен быть числом.")
                 return
 
-            if len(password) < 12:
-                messagebox.showerror("Слишком простой пароль", "Мастер-пароль должен быть длиной не менее 12 символов.")
+            result = validate_password(password)
+            if not result.valid:
+                messagebox.showerror("Слишком простой пароль", result.error or "Пароль не соответствует требованиям.")
+                return
+            if not check_password_strength(password).acceptable:
+                messagebox.showerror("Слабый пароль", "Пароль слишком слабый. Используйте более длинную уникальную фразу.")
                 return
 
             tg_id = int(tg_id_str)
@@ -1034,14 +1055,26 @@ class SeednoxApp(ctk.CTk):
                 return
 
             tg_id = int(tg_id_str)
+            locked, remaining = run_async(self.repo.get_login_lock(tg_id))
+            if locked:
+                messagebox.showerror("Ошибка доступа", f"Слишком много попыток. Через {remaining // 60} мин {remaining % 60} сек.")
+                return
             user = run_async(self.repo.get_user(tg_id))
             if not user:
                 messagebox.showerror("Ошибка", "Пользователь не найден.")
                 return
 
             if not verify_password(user.password_hash, password):
-                messagebox.showerror("Ошибка доступа", "Неверный мастер-пароль.")
+                now_locked, dur = run_async(self.repo.record_login_failure(
+                    tg_id, self.settings.max_password_attempts, self.settings.lockout_duration,
+                ))
+                self.entry_password.delete(0, tk.END)
+                if now_locked:
+                    messagebox.showerror("Ошибка доступа", f"Блокировка на {dur // 60} мин.")
+                else:
+                    messagebox.showerror("Ошибка доступа", "Неверный мастер-пароль.")
                 return
+            run_async(self.repo.reset_login_attempts(tg_id))
 
             # Успешный вход: сохраняем пароль в изменяемом bytearray для zeroize очистки
             self.vault_unlocked = True
@@ -1062,10 +1095,15 @@ class SeednoxApp(ctk.CTk):
 
     def _vault_lock(self) -> None:
         """Стирает ключи из памяти (Zeroize RAM) и закрывает сейф."""
+        self._vault_generation += 1
         if isinstance(self.vault_password, bytearray):
             for i in range(len(self.vault_password)):
                 self.vault_password[i] = 0
             self.vault_password.clear()
+        try:
+            self.clipboard_clear()
+        except Exception:
+            pass
         self.vault_unlocked = False
         self.vault_password = None
         self.vault_user_id = None
@@ -1264,13 +1302,29 @@ class SeednoxApp(ctk.CTk):
         self.right_pane.grid_rowconfigure(0, weight=0)
         self.right_pane.grid_rowconfigure(1, weight=1)
 
-        # Расшифровываем сид и заметку
+        # Расшифровываем сид и заметку (с AAD; legacy-блобы читаются и мигрируют)
+        aad_seed = make_aad(self.vault_user_id, self.active_wallet.entry_type, "seed")
+        aad_note = make_aad(self.vault_user_id, self.active_wallet.entry_type, "note")
         try:
-            decrypted_seed = decrypt_seed(self.active_wallet.encrypted_seed, self.vault_password, self.vault_salt)
+            decrypted_seed = decrypt_seed(self.active_wallet.encrypted_seed, self.vault_password, self.vault_salt, aad_seed)
             if self.active_wallet.encrypted_note:
-                decrypted_note = decrypt_seed(self.active_wallet.encrypted_note, self.vault_password, self.vault_salt)
+                decrypted_note = decrypt_seed(self.active_wallet.encrypted_note, self.vault_password, self.vault_salt, aad_note)
             else:
                 decrypted_note = ""
+            if not is_v2_blob(self.active_wallet.encrypted_seed):
+                # Миграция legacy -> v2 при первом открытии (best effort).
+                try:
+                    new_seed = encrypt_seed(decrypted_seed, self.vault_password, self.vault_salt, aad_seed)
+                    new_note = self.active_wallet.encrypted_note
+                    if self.active_wallet.encrypted_note:
+                        new_note = encrypt_seed(decrypted_note, self.vault_password, self.vault_salt, aad_note)
+                    run_async(self.repo.update_wallet_payload(
+                        self.active_wallet.id, self.vault_user_id, new_seed, new_note,
+                    ))
+                    self.active_wallet.encrypted_seed = new_seed
+                    self.active_wallet.encrypted_note = new_note
+                except Exception:
+                    logger.exception("Миграция записи в формат v2 не удалась")
         except Exception as e:
             logger.exception("Ошибка расшифрования кошелька")
             decrypted_seed = "❌ Ошибка дешифрования!"
@@ -1406,7 +1460,13 @@ class SeednoxApp(ctk.CTk):
             return
 
         try:
-            enc_note = encrypt_seed(new_note, self.vault_password, self.vault_salt) if new_note else None
+            enc_note = (
+                encrypt_seed(
+                    new_note, self.vault_password, self.vault_salt,
+                    make_aad(self.vault_user_id, self.active_wallet.entry_type, "note"),
+                )
+                if new_note else None
+            )
             success = run_async(self.repo.update_wallet_note(self.active_wallet.id, self.vault_user_id, enc_note))
             if success:
                 # Обновим активный кошелек локально
@@ -1481,17 +1541,29 @@ class SeednoxApp(ctk.CTk):
             seed = seed_text.get("1.0", "end-1c").strip()
             note = note_text.get("1.0", "end-1c").strip()
 
-            if not name:
-                messagebox.showerror("Ошибка ввода", "Укажите название кошелька.", parent=dialog)
+            name_result = validate_wallet_name(name)
+            if not name_result.valid:
+                messagebox.showerror("Ошибка ввода", name_result.error or "Некорректное название.", parent=dialog)
                 return
-            if not seed or len(seed.split()) < 12:
-                messagebox.showerror("Ошибка ввода", "Сид-фраза должна содержать не менее 12 слов.", parent=dialog)
+            seed = seed.strip().lower()
+            seed_result = validate_seed_phrase(seed)
+            if not seed_result.valid:
+                messagebox.showerror("Ошибка ввода", seed_result.error or "Некорректная сид-фраза.", parent=dialog)
                 return
 
             try:
                 # Шифруем
-                enc_seed = encrypt_seed(seed, self.vault_password, self.vault_salt)
-                enc_note = encrypt_seed(note, self.vault_password, self.vault_salt) if note else None
+                enc_seed = encrypt_seed(
+                    seed, self.vault_password, self.vault_salt,
+                    make_aad(self.vault_user_id, "seed", "seed"),
+                )
+                enc_note = (
+                    encrypt_seed(
+                        note, self.vault_password, self.vault_salt,
+                        make_aad(self.vault_user_id, "seed", "note"),
+                    )
+                    if note else None
+                )
 
                 # Добавляем в БД
                 run_async(self.repo.add_wallet(
@@ -1611,7 +1683,7 @@ class SeednoxApp(ctk.CTk):
 
         ctk.CTkLabel(
             card1,
-            text="Экспортируйте подготовленный `.zip` архив с `docker-compose.yml`, `.env` и кодом проекта.",
+            text="Экспортируйте подготовленный `.zip` архив с кодом проекта и `.env.example` (ваш `.env` с токеном в архив не включается).",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=COLOR_TEXT_MUTED,
             wraplength=320,
@@ -1631,7 +1703,8 @@ class SeednoxApp(ctk.CTk):
                     return
 
                 with zipfile.ZipFile(file_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for item in ["Dockerfile", "docker-compose.yml", "requirements.txt", "run.py", ".env.example", ".env"]:
+                    # Настоящий .env (BOT_TOKEN, ключи) в пакет не кладём никогда.
+                    for item in ["Dockerfile", "docker-compose.yml", "requirements.txt", "run.py", ".env.example"]:
                         p = PROJECT_ROOT / item
                         if p.exists():
                             zf.write(p, item)
@@ -1886,7 +1959,7 @@ class SeednoxApp(ctk.CTk):
         btn_save.pack(anchor="w", padx=25, pady=25)
 
     def _save_settings(self) -> None:
-        """Считывает поля настроек и перезаписывает .env файл."""
+        """Считывает поля настроек, валидирует и перезаписывает .env одним проходом."""
         try:
             # Читаем значения
             token = self.settings_fields["BOT_TOKEN"].get().strip()
@@ -1899,16 +1972,34 @@ class SeednoxApp(ctk.CTk):
             attempts = self.settings_fields["MAX_PASSWORD_ATTEMPTS"].get().strip()
             lockout = self.settings_fields["LOCKOUT_DURATION"].get().strip()
 
-            # Записываем в .env
-            save_env_value("BOT_TOKEN", token)
-            save_env_value("ALLOWED_USER_IDS", allowed_ids)
-            save_env_value("TELEGRAM_PROXY", tg_proxy)
-            save_env_value("TELEGRAM_API_URL", tg_api_url)
-            save_env_value("DATABASE_PATH", db_path)
-            save_env_value("DB_ENCRYPTION_KEY", db_key)
-            save_env_value("SESSION_TIMEOUT", timeout)
-            save_env_value("MAX_PASSWORD_ATTEMPTS", attempts)
-            save_env_value("LOCKOUT_DURATION", lockout)
+            # Валидация ДО записи: битый .env на диск не попадает.
+            for label, raw, lo, hi in (
+                ("SESSION_TIMEOUT", timeout, 60, 3600),
+                ("MAX_PASSWORD_ATTEMPTS", attempts, 3, 10),
+                ("LOCKOUT_DURATION", lockout, 300, 3600),
+            ):
+                try:
+                    value = int(raw)
+                except ValueError:
+                    raise ValueError(f"{label} должно быть числом") from None
+                if not lo <= value <= hi:
+                    raise ValueError(f"{label} должно быть от {lo} до {hi}")
+
+            old_db_path = self.settings.database_path
+            old_db_key = self.settings.db_encryption_key.get_secret_value() if self.settings.db_encryption_key else ""
+
+            # Одна запись файла вместо девяти перезаписей.
+            save_env_values({
+                "BOT_TOKEN": token,
+                "ALLOWED_USER_IDS": allowed_ids,
+                "TELEGRAM_PROXY": tg_proxy,
+                "TELEGRAM_API_URL": tg_api_url,
+                "DATABASE_PATH": db_path,
+                "DB_ENCRYPTION_KEY": db_key,
+                "SESSION_TIMEOUT": timeout,
+                "MAX_PASSWORD_ATTEMPTS": attempts,
+                "LOCKOUT_DURATION": lockout,
+            })
 
             # Перезагружаем переменные окружения и настройки
             from dotenv import load_dotenv
@@ -1919,6 +2010,20 @@ class SeednoxApp(ctk.CTk):
             from src.config import get_settings
             get_settings.cache_clear()
             self.settings = get_settings()
+
+            new_db_key = self.settings.db_encryption_key.get_secret_value() if self.settings.db_encryption_key else ""
+            if self.settings.database_path != old_db_path or new_db_key != old_db_key:
+                # Живой репозиторий обязан переподключиться к новой БД/ключу.
+                run_async(self.repo.close())
+                self.repo = Repository(self.settings.database_path, encryption_key=new_db_key or None)
+                run_async(self.repo.connect())
+                if self.vault_unlocked:
+                    self._vault_lock()
+
+            if self.launcher.is_running():
+                # Бот применит новые токен/прокси/доступ только после перезапуска.
+                self.launcher.stop()
+                self.launcher.start()
 
             messagebox.showinfo("Успех", f"Настройки сохранены!\n{env_path}")
 
@@ -2039,7 +2144,7 @@ class SeednoxApp(ctk.CTk):
                 return
 
             backup_items = [
-                wallet_to_backup_item(w.name, w.encrypted_seed, w.encrypted_note)
+                wallet_to_backup_item(w.name, w.encrypted_seed, w.encrypted_note, w.entry_type)
                 for w in wallets
             ]
 
@@ -2083,6 +2188,13 @@ class SeednoxApp(ctk.CTk):
             return
 
         def run_background_import():
+            # Снимок состояния на старте: Lock/Restore в главном потоке
+            # зануляет пароль и меняет репозиторий — поток обязан это заметить.
+            generation = self._vault_generation
+            repo = self.repo
+            user_id = self.vault_user_id
+            vault_salt = self.vault_salt
+            vault_password = bytes(self.vault_password) if self.vault_password else None
             try:
                 with open(file_path, "rb") as f:
                     backup_bytes = f.read()
@@ -2090,7 +2202,7 @@ class SeednoxApp(ctk.CTk):
                 # Собираем соли всех зарегистрированных профилей из БД на случай старых бэкапов
                 candidate_salts = []
                 try:
-                    candidate_salts = run_async(self.repo.get_all_salts())
+                    candidate_salts = run_async(repo.get_all_salts())
                 except Exception:
                     pass
 
@@ -2099,8 +2211,8 @@ class SeednoxApp(ctk.CTk):
                 try:
                     payload = decrypt_backup_file(
                         backup_bytes,
-                        self.vault_password,
-                        salt=self.vault_salt,
+                        vault_password,
+                        salt=vault_salt,
                         candidate_salts=candidate_salts
                     )
                 except Exception:
@@ -2117,7 +2229,8 @@ class SeednoxApp(ctk.CTk):
                         pwd_event.set()
 
                     self.after(0, prompt_pwd)
-                    pwd_event.wait()
+                    if not pwd_event.wait(timeout=300):
+                        return
 
                     backup_pwd = pwd_container[0]
                     if not backup_pwd:
@@ -2126,18 +2239,27 @@ class SeednoxApp(ctk.CTk):
                     payload = decrypt_backup_file(
                         backup_bytes,
                         backup_pwd,
-                        salt=self.vault_salt,
+                        salt=vault_salt,
                         candidate_salts=candidate_salts
                     )
 
-                items = [backup_item_to_bytes(w) for w in payload.get("wallets", [])]
+                if self._vault_generation != generation:
+                    # Сейф заблокировали или БД восстановили, пока шёл импорт.
+                    self.after(0, lambda: messagebox.showwarning("Импорт отменён", "Сейф был заблокирован во время импорта."))
+                    return
+
+                if not isinstance(payload, dict) or not isinstance(payload.get("wallets"), list):
+                    raise ValueError("Некорректная структура бэкапа")
+                items = [backup_item_to_bytes(w) for w in payload["wallets"]]
                 if not items:
                     self.after(0, lambda: messagebox.showwarning("Предупреждение", "Файл бэкапа не содержит кошельков."))
                     return
 
-                count = run_async(self.repo.import_wallets(self.vault_user_id, items))
+                count = run_async(repo.import_wallets(user_id, items))
 
                 def on_success():
+                    if self._vault_generation != generation:
+                        return
                     messagebox.showinfo("Успех", f"Успешно импортировано {count} кошельков из .snx файла!")
                     self._load_wallets()
 
@@ -2145,17 +2267,23 @@ class SeednoxApp(ctk.CTk):
 
             except Exception as e:
                 logger.exception("Ошибка импорта .snx бэкапа")
-                self.after(0, lambda: messagebox.showerror("Ошибка импорта", f"Не удалось расшифровать файл .snx:\n{e}"))
+                err_text = str(e)
+                self.after(0, lambda: messagebox.showerror("Ошибка импорта", f"Не удалось расшифровать файл .snx:\n{err_text}"))
 
         thread = threading.Thread(target=run_background_import, daemon=True)
         thread.start()
 
     def _create_db_backup(self) -> None:
         """Копирует текущую базу данных в выбранное пользователем место."""
+        if self.launcher.is_running():
+            messagebox.showerror("Ошибка", "Остановите Telegram-бот перед резервным копированием базы данных.")
+            return
         db_file = self.settings.database_path
         if not db_file.exists():
             messagebox.showerror("Ошибка", f"Файл базы данных не найден по пути: {db_file}")
             return
+        # Сворачиваем WAL, иначе копия без -wal будет неполной.
+        run_async(self.repo.checkpoint())
 
         file_path = filedialog.asksaveasfilename(
             title="Сохранить резервную копию",
@@ -2195,22 +2323,24 @@ class SeednoxApp(ctk.CTk):
         if not file_path:
             return
 
+        db_key = (
+            self.settings.db_encryption_key.get_secret_value()
+            if self.settings.db_encryption_key
+            else None
+        )
         try:
             # Закрываем активное соединение репозитория
             run_async(self.repo.close())
 
-            # Перезаписываем
+            # Перезаписываем; старый -wal/-shm обязаны исчезнуть,
+            # иначе SQLite применит их к восстановленному файлу.
             db_file = self.settings.database_path
-            # Создаем папку data если не существует
             db_file.parent.mkdir(parents=True, exist_ok=True)
+            for suffix in ("-wal", "-shm"):
+                db_file.with_name(db_file.name + suffix).unlink(missing_ok=True)
             shutil.copy2(file_path, db_file)
 
             # Переподключаем репозиторий
-            db_key = (
-                self.settings.db_encryption_key.get_secret_value()
-                if self.settings.db_encryption_key
-                else None
-            )
             self.repo = Repository(self.settings.database_path, encryption_key=db_key)
             run_async(self.repo.connect())
 
@@ -2221,14 +2351,26 @@ class SeednoxApp(ctk.CTk):
 
         except Exception as e:
             logger.exception("Ошибка восстановления базы данных")
+            # Не оставляем приложение с мёртвым репозиторием и открытым сейфом.
+            try:
+                self.repo = Repository(self.settings.database_path, encryption_key=db_key)
+                run_async(self.repo.connect())
+            except Exception:
+                logger.exception("Не удалось переподключить репозиторий после ошибки восстановления")
+            if self.vault_unlocked:
+                self._vault_lock()
             messagebox.showerror("Ошибка восстановления", str(e))
 
     def destroy(self) -> None:
         """Перегрузка для корректной остановки бота при закрытии окна."""
-        if self.launcher.is_running():
-            self.launcher.stop()
-        run_async(self.repo.close())
-        super().destroy()
+        try:
+            if self.launcher.is_running():
+                self.launcher.stop()
+            run_async(self.repo.close())
+        except Exception:
+            logger.exception("Ошибка при закрытии приложения")
+        finally:
+            super().destroy()
 
 def _find_env_path() -> str:
     """Надёжно находит .env файл: рядом с exe/app или в PROJECT_ROOT."""
@@ -2245,36 +2387,44 @@ def _find_env_path() -> str:
     return str(candidate)
 
 
-def save_env_value(key: str, value: str):
-    """Вспомогательная функция для добавления/обновления переменных в .env файле."""
+def save_env_values(values: dict[str, str]):
+    """Одним проходом обновляет несколько ключей в .env файле."""
     env_path = _find_env_path()
     lines = []
-    found = False
-
     if os.path.exists(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
-    # Очищаем перенос строки и \r
-    value_clean = value.replace("\n", "").replace("\r", "")
-
+    remaining = dict(values)
     for i, line in enumerate(lines):
         line_strip = line.strip()
-        if line_strip.startswith(f"{key}=") or line_strip.startswith(f"# {key}=") or line_strip.startswith(f"#{key}="):
-            lines[i] = f"{key}={value_clean}\n"
-            found = True
-            break
+        for key in list(remaining):
+            if line_strip.startswith(f"{key}=") or line_strip.startswith(f"# {key}=") or line_strip.startswith(f"#{key}="):
+                value_clean = remaining.pop(key).replace("\n", "").replace("\r", "")
+                lines[i] = f"{key}={value_clean}\n"
+                break
 
-    if not found:
+    for key, value in remaining.items():
         if lines and not lines[-1].endswith("\n"):
             lines.append("\n")
+        value_clean = value.replace("\n", "").replace("\r", "")
         lines.append(f"{key}={value_clean}\n")
 
     with open(env_path, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(lines)
 
 
+def save_env_value(key: str, value: str):
+    """Вспомогательная функция для добавления/обновления переменной в .env файле."""
+    save_env_values({key: value})
+
+
 def main() -> None:
+    if "--bot" in sys.argv:
+        # Двойной режим собранного exe: запуск Telegram-бота вместо GUI.
+        from src.main import main as bot_main
+        asyncio.run(bot_main())
+        return
     # Создаем папку logs, data если нужно
     os.makedirs(os.path.join(PROJECT_ROOT, "data"), exist_ok=True)
     app = SeednoxApp()

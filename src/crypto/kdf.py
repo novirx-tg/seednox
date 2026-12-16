@@ -33,10 +33,11 @@ def verify_password(password_hash: str, password: str) -> bool:
     hasher = _hasher()
     try:
         hasher.verify(password_hash, password)
-        if hasher.check_needs_rehash(password_hash):
-            return True
         return True
     except VerifyMismatchError:
+        return False
+    except Exception:
+        # Битый/легаси хеш в БД — отказ в доступе, а не краш хендлера.
         return False
 
 

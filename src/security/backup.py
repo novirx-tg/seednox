@@ -2,14 +2,28 @@ import base64
 import json
 from datetime import datetime, timezone
 
-from src.crypto import decrypt_seed, encrypt_seed
-
 import struct
 
 BACKUP_VERSION = 2
 MAGIC_HEADER_V1 = b"SNX1"  # v1 заголовок (4 байта magic + 32 байта соль)
 MAGIC_HEADER_V2 = b"SNX2"  # v2 заголовок (4 байта magic + 6 байт KDF params + 32 байта соль)
 MAGIC_HEADER = MAGIC_HEADER_V2
+
+# Границы KDF-параметров из недоверенного заголовка SNX2: без них файл
+# может заставить Argon2 выделить гигабайты и крутиться часы (DoS/OOM).
+KDF_TIME_MIN, KDF_TIME_MAX = 1, 10
+KDF_MEMORY_MIN, KDF_MEMORY_MAX = 1024, 262144  # КиБ (256 МиБ)
+KDF_PARALLELISM_MIN, KDF_PARALLELISM_MAX = 1, 8
+MAX_BACKUP_SIZE = 50 * 1024 * 1024  # 50 МиБ — с запасом выше лимита Telegram
+
+
+def _validate_kdf_params(time_cost: int, memory_cost: int, parallelism: int) -> None:
+    if not (KDF_TIME_MIN <= time_cost <= KDF_TIME_MAX):
+        raise ValueError(f"Недопустимый time_cost в заголовке бэкапа: {time_cost}")
+    if not (KDF_MEMORY_MIN <= memory_cost <= KDF_MEMORY_MAX):
+        raise ValueError(f"Недопустимый memory_cost в заголовке бэкапа: {memory_cost}")
+    if not (KDF_PARALLELISM_MIN <= parallelism <= KDF_PARALLELISM_MAX):
+        raise ValueError(f"Недопустимый parallelism в заголовке бэкапа: {parallelism}")
 
 
 def _encrypt_seed_with_argon_params(
@@ -62,6 +76,9 @@ def create_encrypted_backup(
     t_cost = time_cost if time_cost is not None else s.argon2_time_cost
     m_cost = memory_cost if memory_cost is not None else s.argon2_memory_cost
     p_par = parallelism if parallelism is not None else s.argon2_parallelism
+    _validate_kdf_params(t_cost, m_cost, p_par)
+    if len(salt) != 32:
+        raise ValueError("Соль для бэкапа должна быть ровно 32 байта")
 
     payload = {
         "version": BACKUP_VERSION,
@@ -142,9 +159,13 @@ def decrypt_backup_file(
         except Exception:
             pass
 
+    if len(data) > MAX_BACKUP_SIZE:
+        raise ValueError("Файл бэкапа слишком большой")
+
     # 1. Формат SNX2 с встроенными KDF-метаданными (4B magic + 6B kdf + 32B salt = 42B)
     if data.startswith(MAGIC_HEADER_V2) and len(data) >= 42:
         t_cost, m_cost, p_par = struct.unpack(">BIB", data[4:10])
+        _validate_kdf_params(t_cost, m_cost, p_par)
         embedded_salt = data[10:42]
         encrypted_payload = data[42:]
         plaintext = _decrypt_seed_with_argon_params(
@@ -213,14 +234,21 @@ def wallet_to_backup_item(
     name: str,
     encrypted_seed: bytes,
     encrypted_note: bytes | None,
+    entry_type: str = "seed",
 ) -> dict:
     return {
         "name": name,
         "encrypted_seed": encrypted_seed.hex(),
         "encrypted_note": encrypted_note.hex() if encrypted_note else None,
+        "entry_type": entry_type,
     }
 
 
-def backup_item_to_bytes(item: dict) -> tuple[str, bytes, bytes | None]:
+def backup_item_to_bytes(item: dict) -> tuple[str, bytes, bytes | None, str]:
     note = bytes.fromhex(item["encrypted_note"]) if item.get("encrypted_note") else None
-    return item["name"], bytes.fromhex(item["encrypted_seed"]), note
+    return (
+        item["name"],
+        bytes.fromhex(item["encrypted_seed"]),
+        note,
+        item.get("entry_type") or "seed",
+    )

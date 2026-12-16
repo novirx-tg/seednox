@@ -1,4 +1,4 @@
-from .encryption import decrypt_seed, encrypt_seed
+from .encryption import decrypt_seed, encrypt_seed, is_v2_blob, make_aad
 from .kdf import derive_key, generate_salt, hash_password, verify_password
 
 __all__ = [
@@ -8,4 +8,6 @@ __all__ = [
     "generate_salt",
     "hash_password",
     "verify_password",
+    "is_v2_blob",
+    "make_aad",
 ]

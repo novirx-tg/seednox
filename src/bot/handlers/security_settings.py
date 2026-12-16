@@ -1,18 +1,19 @@
 import asyncio
+import html
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from src.bot.keyboards import MENU_BUTTONS, cancel_keyboard, main_menu_keyboard, settings_keyboard
+from src.bot.helpers import delete_quietly
+from src.bot.keyboards import MENU_BUTTONS, cancel_keyboard, main_menu_keyboard
 from src.bot.states import BackupRestore, SetupDuress, SetupPin
-from src.crypto import encrypt_seed, hash_password, verify_password
+from src.crypto import hash_password, verify_password
 from src.database.repository import Repository
 from src.security.audit import AuditLogger
 from src.security.backup import backup_item_to_bytes, decrypt_backup_file
 from src.security.password_strength import check_password_strength
 from src.security.session import SessionManager
-from src.security.validators import validate_seed_phrase, validate_wallet_name
 
 router = Router()
 
@@ -22,6 +23,9 @@ async def show_audit(callback: CallbackQuery, repo: Repository, session: Session
     if not session.peek_unlocked(callback.from_user.id):
         await callback.answer("Заблокирован", show_alert=True)
         return
+    if session.is_duress_mode(callback.from_user.id):
+        await callback.answer("Недоступно в duress-режиме", show_alert=True)
+        return
     entries = await repo.get_audit_log(callback.from_user.id, 15)
     if not entries:
         await callback.message.edit_text("📜 Журнал пуст.")
@@ -29,8 +33,8 @@ async def show_audit(callback: CallbackQuery, repo: Repository, session: Session
         lines = []
         for e in reversed(entries):
             t = e.created_at.strftime("%d.%m %H:%M")
-            d = f" — {e.details}" if e.details else ""
-            lines.append(f"• {t}: {e.action}{d}")
+            d = f" — {html.escape(e.details)}" if e.details else ""
+            lines.append(f"• {t}: {html.escape(e.action)}{d}")
         await callback.message.edit_text(
             "📜 <b>Журнал активности</b>\n\n" + "\n".join(lines),
             parse_mode="HTML",
@@ -40,6 +44,9 @@ async def show_audit(callback: CallbackQuery, repo: Repository, session: Session
 
 @router.callback_query(F.data == "setup_pin")
 async def setup_pin_start(callback: CallbackQuery, state: FSMContext, session: SessionManager) -> None:
+    if not session.peek_unlocked(callback.from_user.id):
+        await callback.answer("Заблокирован", show_alert=True)
+        return
     if session.is_duress_mode(callback.from_user.id):
         await callback.answer("Недоступно в duress-режиме", show_alert=True)
         return
@@ -56,9 +63,13 @@ async def cancel_pin(message: Message, state: FSMContext) -> None:
 
 
 @router.message(SetupPin.pin, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_pin(message: Message, state: FSMContext) -> None:
+async def process_pin(message: Message, state: FSMContext, session: SessionManager) -> None:
     pin = (message.text or "").strip()
-    await message.delete()
+    await delete_quietly(message)
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     if not pin.isdigit() or len(pin) != 6:
         await message.answer("PIN: 6 цифр.")
         return
@@ -69,17 +80,22 @@ async def process_pin(message: Message, state: FSMContext) -> None:
 
 @router.message(SetupPin.pin_confirm, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def confirm_pin(
-    message: Message, state: FSMContext, repo: Repository, audit: AuditLogger,
+    message: Message, state: FSMContext, repo: Repository, session: SessionManager, audit: AuditLogger,
 ) -> None:
     pin = (message.text or "").strip()
-    await message.delete()
+    await delete_quietly(message)
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     data = await state.get_data()
     if pin != data.get("pin"):
         await message.answer("❌ PIN не совпадает.")
         await state.clear()
         return
     tid = message.from_user.id
-    await repo.update_pin(tid, hash_password(pin), True)
+    pin_hash = await asyncio.to_thread(hash_password, pin)
+    await repo.update_pin(tid, pin_hash, True)
     await audit.log(tid, "pin_enabled")
     await state.clear()
     await message.answer("✅ PIN включён.", reply_markup=main_menu_keyboard())
@@ -87,6 +103,9 @@ async def confirm_pin(
 
 @router.callback_query(F.data == "setup_duress")
 async def setup_duress_start(callback: CallbackQuery, state: FSMContext, session: SessionManager) -> None:
+    if not session.peek_unlocked(callback.from_user.id):
+        await callback.answer("Заблокирован", show_alert=True)
+        return
     if session.is_duress_mode(callback.from_user.id):
         await callback.answer("Выйдите из duress-режима", show_alert=True)
         return
@@ -109,11 +128,15 @@ async def cancel_duress(message: Message, state: FSMContext) -> None:
 
 
 @router.message(SetupDuress.password, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def duress_password(message: Message, state: FSMContext, repo: Repository) -> None:
+async def duress_password(message: Message, state: FSMContext, repo: Repository, session: SessionManager) -> None:
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     user = await repo.get_user(message.from_user.id)
-    if user and verify_password(user.password_hash, password):
+    if user and await asyncio.to_thread(verify_password, user.password_hash, password):
         await message.answer("❌ Duress-пароль не должен совпадать с основным.")
         return
     if not check_password_strength(password).acceptable:
@@ -126,17 +149,22 @@ async def duress_password(message: Message, state: FSMContext, repo: Repository)
 
 @router.message(SetupDuress.password_confirm, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def duress_confirm(
-    message: Message, state: FSMContext, repo: Repository, audit: AuditLogger,
+    message: Message, state: FSMContext, repo: Repository, session: SessionManager, audit: AuditLogger,
 ) -> None:
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     data = await state.get_data()
     if password != data.get("duress_password"):
         await message.answer("❌ Не совпадает.")
         await state.clear()
         return
     tid = message.from_user.id
-    await repo.update_duress(tid, hash_password(password))
+    duress_hash = await asyncio.to_thread(hash_password, password)
+    await repo.update_duress(tid, duress_hash)
     await audit.log(tid, "duress_enabled")
     await state.clear()
     await message.answer(
@@ -183,11 +211,16 @@ async def restore_start(callback: CallbackQuery, state: FSMContext, session: Ses
 async def restore_file(
     message: Message, state: FSMContext, repo: Repository, session: SessionManager,
 ) -> None:
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     doc = message.document
     if not doc.file_name or not doc.file_name.endswith(".snx"):
         await message.answer("Нужен файл .snx")
         return
     file = await message.bot.download(doc)
+    await delete_quietly(message)
     await state.update_data(backup_bytes=file.read())
     await state.set_state(BackupRestore.password)
     await message.answer("🔐 Пароль для расшифровки бэкапа:", reply_markup=cancel_keyboard())
@@ -198,22 +231,26 @@ async def restore_password(
     message: Message, state: FSMContext, repo: Repository, session: SessionManager, audit: AuditLogger,
 ) -> None:
     password = message.text or ""
-    await message.delete()
+    await delete_quietly(message)
+    if not session.peek_unlocked(message.from_user.id) or session.is_duress_mode(message.from_user.id):
+        await state.clear()
+        await message.answer("🔒 Сессия недоступна. Разблокируйте сейф: /unlock")
+        return
     data = await state.get_data()
     user = await repo.get_user(message.from_user.id)
-    if user is None:
+    if user is None or "backup_bytes" not in data:
         await state.clear()
+        await message.answer("❌ Данные бэкапа потеряны. Начните заново.")
         return
     try:
         payload = await asyncio.to_thread(decrypt_backup_file, data["backup_bytes"], password, user.salt)
+        if not isinstance(payload, dict) or not isinstance(payload.get("wallets"), list):
+            raise ValueError("Некорректная структура бэкапа")
+        items = [backup_item_to_bytes(w) for w in payload["wallets"]]
     except Exception:
         await message.answer("❌ Неверный пароль или повреждённый файл.")
         await state.clear()
         return
-
-    items = []
-    for w in payload.get("wallets", []):
-        items.append(backup_item_to_bytes(w))
 
     count = await repo.import_wallets(message.from_user.id, items)
     await audit.log(message.from_user.id, "restore", f"{count} кошельков")

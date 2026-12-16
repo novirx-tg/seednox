@@ -10,8 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8-sig",
         extra="ignore",
     )
 
@@ -33,9 +33,9 @@ class Settings(BaseSettings):
     argon2_memory_cost: int = Field(default=65536, ge=16384, le=262144)
     argon2_parallelism: int = Field(default=4, ge=1, le=8)
 
-    min_password_length: int = 12
-    max_wallet_name_length: int = 64
-    max_wallets_per_user: int = 100
+    min_password_length: int = Field(default=12, ge=8, le=64)
+    max_wallet_name_length: int = Field(default=64, ge=1, le=256)
+    max_wallets_per_user: int = Field(default=100, ge=1, le=10000)
 
     @field_validator("database_path", mode="before")
     @classmethod
@@ -48,28 +48,39 @@ class Settings(BaseSettings):
     @field_validator("allowed_user_ids", mode="before")
     @classmethod
     def parse_allowed_user_ids(cls, value: any) -> list[int] | None:
+        # Строгий парсинг: битое значение — ошибка конфигурации, а не
+        # молчаливое превращение в пустой список (fail-open доступ любому).
         if value is None or value == "":
             return None
+        if isinstance(value, bool):
+            raise ValueError("ALLOWED_USER_IDS: недопустимое значение")
         if isinstance(value, (int, float)):
             return [int(value)]
         if isinstance(value, list):
-            return [int(x) for x in value if str(x).strip().lstrip('-').isdigit()]
+            out: list[int] = []
+            for x in value:
+                if isinstance(x, bool):
+                    raise ValueError(f"ALLOWED_USER_IDS: недопустимый элемент {x!r}")
+                out.append(int(x))
+            return out or None
         if isinstance(value, str):
             value = value.strip()
             if not value:
                 return None
             if value.startswith("[") and value.endswith("]"):
                 import json
-                try:
-                    parsed = json.loads(value)
-                    return [int(x) for x in parsed]
-                except Exception:
-                    pass
-            return [int(x.strip()) for x in value.split(",") if x.strip().lstrip('-').isdigit()]
-        try:
-            return [int(value)]
-        except (ValueError, TypeError):
-            return None
+                parsed = json.loads(value)  # ValueError при битом JSON — наружу
+                if not isinstance(parsed, list):
+                    raise ValueError("ALLOWED_USER_IDS: ожидается JSON-список ID")
+                return [int(x) for x in parsed] or None
+            out = []
+            for part in value.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                out.append(int(part))  # ValueError при мусоре — наружу
+            return out or None
+        return [int(value)]  # TypeError/ValueError пробрасываются
 
 
 @lru_cache

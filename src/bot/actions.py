@@ -73,16 +73,17 @@ async def do_lock(message: Message, session: SessionManager, audit: AuditLogger)
     await message.answer("🔒 Заблокирован.", reply_markup=locked_keyboard())
 
 
-async def do_status(message: Message, session: SessionManager) -> None:
+async def do_status(message: Message, state: FSMContext, session: SessionManager) -> None:
     if session.peek_unlocked(message.from_user.id):
-        mode = "duress" if session.is_duress_mode(message.from_user.id) else "обычный"
+        # Режим duress не раскрываем: статус одинаков в обоих режимах.
         remaining = session.format_remaining(message.from_user.id)
         await message.answer(
-            f"🔓 Открыт ({mode}). ⏱ {remaining}",
+            f"🔓 Открыт. ⏱ {remaining}",
             reply_markup=main_menu_keyboard(),
         )
     elif session.peek_pending_pin(message.from_user.id):
         from src.bot.keyboards import cancel_keyboard
+        await state.set_state(Unlock.pin)
         await message.answer("Введите PIN:", reply_markup=cancel_keyboard())
     else:
         await message.answer("🔒 Заблокирован.", reply_markup=locked_keyboard())

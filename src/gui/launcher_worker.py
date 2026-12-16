@@ -4,6 +4,7 @@ import subprocess
 import threading
 import queue
 import logging
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,18 @@ class BotLauncher:
         env["PYTHONIOENCODING"] = "utf-8"
 
         try:
-            # Запуск бота через тот же интерпретатор Python
+            if getattr(sys, "frozen", False):
+                # Собранный exe — двойной режим: --bot запускает Telegram-бота,
+                # а не вторую копию GUI. cwd — папка exe (там .env и data/).
+                cmd = [sys.executable, "--bot"]
+                cwd = str(Path(sys.executable).parent)
+            else:
+                # Запуск бота через тот же интерпретатор Python из корня проекта
+                cmd = [sys.executable, "-m", "src.main"]
+                cwd = str(Path(__file__).resolve().parent.parent.parent)
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "src.main"],
+                cmd,
+                cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -59,36 +69,46 @@ class BotLauncher:
             return
 
         self._stop_event.set()
+        proc = self.process
         try:
             # Отправляем сигнал мягкого завершения (SIGTERM на Linux/macOS, CTRL_BREAK/SIGTERM на Windows)
             # На Windows terminate() работает как TerminateProcess, но aiogram также корректно завершает работу.
-            self.process.terminate()
+            proc.terminate()
             try:
                 # Ожидаем завершения процесса до 5 секунд
-                self.process.wait(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                # Если не завершился сам, убиваем принудительно
-                self.process.kill()
+                # Если не завершился сам, убиваем принудительно и дожидаемся
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         except Exception as e:
             logger.exception("Ошибка при остановке процесса бота")
             self.log_queue.put(f"⚠️ Ошибка при остановке: {e}\n")
         finally:
-            self.process = None
+            if self.process is proc:
+                self.process = None
 
     def _read_logs(self) -> None:
         """Метод для чтения вывода процесса в фоновом режиме."""
-        if not self.process or not self.process.stdout:
+        proc = self.process  # свой процесс захватываем один раз: гонка при рестарте
+        if not proc or not proc.stdout:
             return
 
         while not self._stop_event.is_set():
-            line = self.process.stdout.readline()
+            line = proc.stdout.readline()
             if not line:
                 break
             # Передаем строчку лога в очередь GUI
             self.log_queue.put(line)
 
-        # Ожидаем завершения процесса, если он еще жив
-        if self.process:
-            self.process.wait()
-            self.log_queue.put(f"ℹ️ Процесс бота завершился с кодом {self.process.returncode}\n")
+        # Ожидаем завершения именно своего процесса, если он еще жив
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        self.log_queue.put(f"ℹ️ Процесс бота завершился с кодом {proc.returncode}\n")
+        if self.process is proc:
             self.process = None

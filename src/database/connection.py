@@ -12,7 +12,10 @@ def _sqlcipher_connector(db_path: Path, key: str):
         import sqlcipher3.dbapi2 as sqlcipher  # type: ignore[import-untyped]
 
         conn = sqlcipher.connect(str(db_path))
-        conn.execute("PRAGMA key = ?", (key,))
+        # PRAGMA не принимает bind-параметр — ключ вставляется литералом
+        # с удвоением одинарных кавычек.
+        escaped = key.replace("'", "''")
+        conn.execute(f"PRAGMA key = '{escaped}'")
         conn.execute("PRAGMA cipher_compatibility = 4")
         return conn
 
@@ -25,7 +28,11 @@ async def open_database(db_path: Path, encryption_key: str | None) -> aiosqlite.
     if encryption_key:
         try:
             connector = _sqlcipher_connector(db_path, encryption_key)
-            conn = await aiosqlite.connect(db_path, connector=connector)
+            # aiosqlite >= 0.20 не принимает connector= в connect() —
+            # Connection собирается напрямую из нашего connector-вызываемого.
+            from aiosqlite.core import Connection as _AsyncConnection
+
+            conn = await _AsyncConnection(connector, 64)
             logger.info("SQLCipher: база зашифрована")
             return conn
         except ImportError as exc:
