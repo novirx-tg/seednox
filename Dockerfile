@@ -19,7 +19,7 @@ WORKDIR /app
 
 # Только рантайм-библиотека SQLCipher, без компиляторов и заголовков.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsqlcipher0 \
+    libsqlcipher1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /install /usr/local
